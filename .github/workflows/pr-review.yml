@@ -1,0 +1,97 @@
+name: review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_call:
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: true
+
+jobs:
+  # CI в репозиториях организации устроен по-разному, поэтому ждём все остальные check runs
+  # этого коммита, а не конкретную задачу через needs.
+  wait-for-ci:
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      checks: read
+    steps:
+      - name: Wait for other checks on the head commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          start=$(date +%s)
+          while :; do
+            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" --paginate --jq '
+              .check_runs[]
+              | select(.name | test("(^|/ )(wait-for-ci|code-review|security-review)$") | not)
+              | [.name, .status, (.conclusion // "")] | @tsv')
+            failed=$(printf '%s\n' "$runs" | awk -F'\t' '$3 ~ /^(failure|cancelled|timed_out|action_required|startup_failure)$/ {print $1}')
+            if [ -n "$failed" ]; then
+              echo "::error::CI failed: $(printf '%s' "$failed" | tr '\n' ',')"
+              exit 1
+            fi
+            pending=$(printf '%s\n' "$runs" | awk -F'\t' 'NF && $2 != "completed" {print $1}')
+            # CI регистрирует check runs не сразу после события, пустой список в первые секунды
+            # ещё ничего не значит.
+            if [ -z "$pending" ] && [ $(( $(date +%s) - start )) -ge 60 ]; then
+              echo "CI is green"
+              exit 0
+            fi
+            sleep 20
+          done
+
+  # Один раунд на PR: обе проверки пропускают PR, где уже оставили замечания. Мерж держат
+  # открытые треды (required conversation resolution), а не статус этих задач.
+  code-review:
+    needs: wait-for-ci
+    runs-on: ubuntu-latest
+    # Без отмены: прерванное ревью успевает оставить часть комментариев, и следующий запуск
+    # посчитает PR уже проверенным.
+    concurrency:
+      group: code-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
+          anthropic_organization_id: 3e0cc565-0b06-43ac-b0d2-e334af3831dc
+          anthropic_service_account_id: svac_01PPQdxbQgE7vF83h465YwgD
+          plugin_marketplaces: https://github.com/anthropics/claude-code.git
+          plugins: code-review@claude-code-plugins
+          prompt: /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
+
+  security-review:
+    needs: code-review
+    runs-on: ubuntu-latest
+    # Action резервирует запуск в кэше до сканирования: отменённый запуск закрыл бы PR
+    # для всех следующих.
+    concurrency:
+      group: security-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+
+      - uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda # main
+        with:
+          claude-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude-model: claude-opus-5-5
+          comment-pr: true
