@@ -75,6 +75,7 @@ runs:
         fi
 
     - if: steps.plan.outputs.run == 'true' && steps.plan.outputs.round == '1' && inputs.first-round-command != ''
+      id: plugin
       uses: anthropics/claude-code-action@v1
       with:
         anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
@@ -85,6 +86,7 @@ runs:
         prompt: /${{ inputs.first-round-command }}:${{ inputs.first-round-command }} ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
 
     - if: steps.plan.outputs.run == 'true' && !(steps.plan.outputs.round == '1' && inputs.first-round-command != '')
+      id: agent
       uses: anthropics/claude-code-action@v1
       with:
         anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
@@ -113,7 +115,8 @@ runs:
         claude_args: |
           --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),Bash(git diff:*),Bash(git log:*)"
 
-    - if: steps.plan.outputs.run == 'true'
+    # Без токена приложения action выходит успешно, но ревью не делает: такой раунд не считаем.
+    - if: steps.plugin.outputs.execution_file != '' || steps.agent.outputs.execution_file != ''
       name: Record the round
       shell: bash
       env:
