@@ -11,6 +11,9 @@ inputs:
   instructions:
     description: What to look for and how to report it.
     required: true
+  first-round-command:
+    description: Plugin command for the first round, from the claude-code-plugins marketplace, instead of the instructions.
+    default: ""
   max-rounds:
     description: Rounds per PR after which automatic review stops.
     default: "3"
@@ -71,7 +74,17 @@ runs:
           echo "text=Review all changes in the pull request: run \`gh pr diff $PR\`." >> "$GITHUB_OUTPUT"
         fi
 
-    - if: steps.plan.outputs.run == 'true'
+    - if: steps.plan.outputs.run == 'true' && steps.plan.outputs.round == '1' && inputs.first-round-command != ''
+      uses: anthropics/claude-code-action@v1
+      with:
+        anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
+        anthropic_organization_id: 3e0cc565-0b06-43ac-b0d2-e334af3831dc
+        anthropic_service_account_id: svac_01PPQdxbQgE7vF83h465YwgD
+        plugin_marketplaces: https://github.com/anthropics/claude-code.git
+        plugins: ${{ inputs.first-round-command }}@claude-code-plugins
+        prompt: /${{ inputs.first-round-command }}:${{ inputs.first-round-command }} ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
+
+    - if: steps.plan.outputs.run == 'true' && !(steps.plan.outputs.round == '1' && inputs.first-round-command != '')
       uses: anthropics/claude-code-action@v1
       with:
         anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
