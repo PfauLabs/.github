@@ -4,9 +4,6 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_call:
-    secrets:
-      ANTHROPIC_API_KEY:
-        required: true
 
 jobs:
   # CI в репозиториях организации устроен по-разному, поэтому ждём все остальные check runs
@@ -47,13 +44,13 @@ jobs:
             sleep 20
           done
 
-  # Один раунд на PR: обе проверки пропускают PR, где уже оставили замечания. Мерж держат
-  # открытые треды (required conversation resolution), а не статус этих задач.
+  # До трёх раундов на PR, следующие смотрят только новые коммиты. Мерж держат открытые
+  # треды (required conversation resolution), а не статус этих задач.
   code-review:
     needs: wait-for-ci
     runs-on: ubuntu-latest
-    # Без отмены: прерванное ревью успевает оставить часть комментариев, и следующий запуск
-    # посчитает PR уже проверенным.
+    # Без отмены: прерванный раунд успевает оставить часть замечаний, но не записывает себя
+    # в счётчик, и следующий повторит их.
     concurrency:
       group: code-review-${{ github.repository }}-${{ github.event.pull_request.number }}
     permissions:
@@ -61,37 +58,37 @@ jobs:
       pull-requests: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: PfauMC/.github/.github/actions/review-round@main
         with:
-          fetch-depth: 1
+          kind: code
+          title: Code review
+          instructions: |
+            Find bugs that the change introduces: logic errors, broken edge cases, wrong error
+            handling, concurrency and resource leaks, and changes that break other code in the
+            repository. Check that the change does what the PR description says. For a bug fix,
+            check that it fixes the root cause.
 
-      - uses: anthropics/claude-code-action@v1
-        with:
-          anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
-          anthropic_organization_id: 3e0cc565-0b06-43ac-b0d2-e334af3831dc
-          anthropic_service_account_id: svac_01PPQdxbQgE7vF83h465YwgD
-          plugin_marketplaces: https://github.com/anthropics/claude-code.git
-          plugins: code-review@claude-code-plugins
-          prompt: /code-review:code-review ${{ github.repository }}/pull/${{ github.event.pull_request.number }} --comment
+            Search in parallel with several independent subagents, then give each candidate
+            finding to a separate subagent that tries to disprove it. Keep only the findings
+            that survive.
 
   security-review:
     needs: code-review
     runs-on: ubuntu-latest
-    # Action резервирует запуск в кэше до сканирования: отменённый запуск закрыл бы PR
-    # для всех следующих.
     concurrency:
       group: security-review-${{ github.repository }}-${{ github.event.pull_request.number }}
     permissions:
       contents: read
       pull-requests: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: PfauMC/.github/.github/actions/review-round@main
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 2
-
-      - uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda # main
-        with:
-          claude-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
-          claude-model: claude-opus-5-5
-          comment-pr: true
+          kind: security
+          title: Security review
+          instructions: |
+            Find vulnerabilities that the change introduces: injection (SQL, command, path),
+            broken authentication or access control, secrets or credentials in code, unsafe
+            deserialization, SSRF, insecure cryptography, race conditions and TOCTOU, and
+            sensitive data in logs or responses. Report a finding only with a concrete attack
+            scenario that the code allows.

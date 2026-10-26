@@ -1,0 +1,126 @@
+name: review-round
+description: One review round on a pull request, capped per PR; later rounds review only new commits.
+
+inputs:
+  kind:
+    description: Review kind, used in the status comment marker (code or security).
+    required: true
+  title:
+    description: Heading of the status comment.
+    required: true
+  instructions:
+    description: What to look for and how to report it.
+    required: true
+  max-rounds:
+    description: Rounds per PR after which automatic review stops.
+    default: "3"
+
+runs:
+  using: composite
+  steps:
+    # Состояние раундов живёт в одном комментарии бота: номер раунда и проверенные коммиты.
+    # По нему же видно, где остановилось автоматическое ревью.
+    - name: Plan the round
+      id: plan
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        MARKER: "<!-- pr-review:${{ inputs.kind }} -->"
+        MAX: ${{ inputs.max-rounds }}
+      run: |
+        comment=$(gh api "repos/$REPO/issues/$PR/comments?per_page=100" --paginate \
+          --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | contains(\"$MARKER\"))) | {id, body}" | sed -n 1p)
+        id=$(jq -r '.id // empty' <<<"$comment")
+        rounds=$(jq -r '.body // ""' <<<"$comment" | grep -oE '^- [0-9]+: [0-9a-f]{40}' || true)
+        n=$(printf '%s' "$rounds" | grep -c . || true)
+        last=$(printf '%s\n' "$rounds" | tail -n 1 | awk '{print $3}')
+        run=true
+        if [ "$last" = "$HEAD" ] || [ "$n" -ge "$MAX" ]; then run=false; fi
+        {
+          echo "run=$run"
+          echo "id=$id"
+          echo "round=$((n + 1))"
+          echo "last=$last"
+          echo "rounds<<EOF"
+          printf '%s\n' "$rounds"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+        [ "$run" = true ] || echo "Skip: round $n of $MAX, last reviewed ${last:-none}"
+
+    - if: steps.plan.outputs.run == 'true'
+      uses: actions/checkout@v4
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        fetch-depth: 0
+
+    # После force-push прошлого коммита может не быть: тогда раунд смотрит весь PR.
+    - if: steps.plan.outputs.run == 'true'
+      id: scope
+      shell: bash
+      env:
+        LAST: ${{ steps.plan.outputs.last }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        if [ -n "$LAST" ] && git cat-file -e "$LAST^{commit}" 2>/dev/null; then
+          echo "text=This is a follow-up round. Review only the changes between $LAST and $HEAD: run \`git diff $LAST $HEAD\`. Ignore changes that come from merging the base branch. Read the existing review comments on the PR first and do not repeat an issue that is already raised there." >> "$GITHUB_OUTPUT"
+        else
+          echo "text=Review all changes in the pull request: run \`gh pr diff $PR\`." >> "$GITHUB_OUTPUT"
+        fi
+
+    - if: steps.plan.outputs.run == 'true'
+      uses: anthropics/claude-code-action@v1
+      with:
+        anthropic_federation_rule_id: fdrl_01WSPGJhiw9D3C6Tpk8c2gpa
+        anthropic_organization_id: 3e0cc565-0b06-43ac-b0d2-e334af3831dc
+        anthropic_service_account_id: svac_01PPQdxbQgE7vF83h465YwgD
+        prompt: |
+          REPO: ${{ github.repository }}
+          PR NUMBER: ${{ github.event.pull_request.number }}
+
+          The PR head is checked out in the working directory. Read the PR title and
+          description with `gh pr view` to learn the intent of the change.
+
+          ${{ steps.scope.outputs.text }}
+
+          ${{ inputs.instructions }}
+
+          Report only findings that you can prove from the code, with file and line evidence.
+          Do not report pre-existing issues, style, or issues that a linter catches. If you are
+          not certain an issue is real, do not report it.
+
+          Post one inline comment per finding with
+          `mcp__github_inline_comment__create_inline_comment` and `confirmed: true`. Begin the
+          comment with the severity: **Important** or **Nit**. For a small self-contained fix,
+          add a suggestion block. Write the comments in Russian. Post nothing else: no summary
+          comments and no comments without a finding.
+        claude_args: |
+          --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh api repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/comments:*),Bash(git diff:*),Bash(git log:*)"
+
+    - if: steps.plan.outputs.run == 'true'
+      name: Record the round
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR: ${{ github.event.pull_request.number }}
+        HEAD: ${{ github.event.pull_request.head.sha }}
+        ID: ${{ steps.plan.outputs.id }}
+        ROUND: ${{ steps.plan.outputs.round }}
+        ROUNDS: ${{ steps.plan.outputs.rounds }}
+        MAX: ${{ inputs.max-rounds }}
+        TITLE: ${{ inputs.title }}
+        MARKER: "<!-- pr-review:${{ inputs.kind }} -->"
+      run: |
+        tail="Следующий push запустит раунд $((ROUND + 1)) только по новым коммитам."
+        [ "$ROUND" -ge "$MAX" ] && tail="Лимит раундов исчерпан, дальше ревью вручную."
+        body=$(printf '%s\n**%s**: раунд %s из %s. Замечания — inline-треды; закройте каждый, исправив код или ответив, почему это не нужно. %s\n\n%s\n- %s: %s\n' \
+          "$MARKER" "$TITLE" "$ROUND" "$MAX" "$tail" "$ROUNDS" "$ROUND" "$HEAD" | sed '/^$/N;/^\n$/D')
+        if [ -n "$ID" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$ID" -f body="$body" >/dev/null
+        else
+          gh api "repos/$REPO/issues/$PR/comments" -f body="$body" >/dev/null
+        fi
